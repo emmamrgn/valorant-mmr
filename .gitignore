@@ -1,0 +1,37 @@
+# Variables d'environnement et secrets
+.env
+.env.*
+!.env.example
+
+# Environnements virtuels Python
+.venv/
+venv/
+env/
+ENV/
+
+# Fichiers Python générés
+__pycache__/
+*.py[cod]
+
+# Paquets et builds Python
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# Tests et couverture
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Outils de typage et de lint
+.mypy_cache/
+.dmypy.json
+.pyre/
+.ruff_cache/
+
+# Fichiers système
+.DS_Store
+Thumbs.db
