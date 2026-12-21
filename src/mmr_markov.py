@@ -1,11 +1,11 @@
 """
-cogs/mmr_markov.py
+src/mmr_markov.py
 ===================
 
-Commande Discord `/mmr` qui adapte le script `valorant_mmr_markov.py` :
-récupère l'historique MMR réel d'un joueur via l'API HenrikDev, modélise
-sa progression comme une chaîne de Markov contrôlée, et renvoie le
-graphique de comparaison (réel vs. simulé) directement dans Discord.
+Commande Discord `/mmr` qui récupère l'historique compétitif fourni par
+l'API HenrikDev, modélise cette série comme une chaîne de Markov contrôlée,
+et renvoie un graphique de comparaison (historique vs. simulé) dans Discord.
+L'API n'expose pas le MMR caché de Riot.
 
 Le calcul (appels API + numpy + matplotlib) est lourd et bloquant, donc il
 tourne dans un thread séparé (asyncio.to_thread) pour ne jamais geler le
@@ -223,7 +223,7 @@ REGIONS = [
 
 
 # --------------------------------------------------------------------------- #
-# 1. Récupération des données réelles (proxy du MMR)
+# 1. Récupération des données compétitives (proxy du rang visible)
 # --------------------------------------------------------------------------- #
 
 @dataclass
@@ -265,7 +265,7 @@ def _parse_entries(entries: list[dict]) -> list[MatchPoint]:
 
 def _filter_valid_elo(points: list[MatchPoint]) -> list[MatchPoint]:
     """Retire les points à elo=0 : resets de saison / placements non classés,
-    qui ne reflètent pas un vrai MMR et faussent le graphique."""
+    qui ne reflètent pas le rang compétitif et faussent le graphique."""
     return [p for p in points if p.elo > 0]
 
 
@@ -344,99 +344,6 @@ def _get(url: str, api_key: str, timeout: float = 15) -> dict:
     resp = requests.get(url, headers={"Authorization": api_key}, timeout=timeout)
     resp.raise_for_status()
     return resp.json()
-
-
-# --------------------------------------------------------------------------- #
-# 1bis. Ajustement à la force du lobby (échantillonné)
-# --------------------------------------------------------------------------- #
-#
-# L'historique elo (mmr-history) ne contient que le MMR du joueur, pas la
-# composition des parties. Pour savoir si un match a été joué contre un lobby
-# plus fort ou plus faible que le joueur, il faut récupérer le détail complet
-# de CE match (v4/match/{region}/{match_id}) — un appel API par match. Comme
-# l'historique peut contenir jusqu'à 300 matchs, on n'échantillonne qu'une
-# vingtaine de points répartis sur toute la période plutôt que de tout
-# récupérer.
-
-def tier_id_to_approx_elo(tier_id: int) -> float:
-    """Convertit un tier.id (échelle Riot/HenrikDev : 3=Fer 1 ... 26=Immortel 3,
-    27=Radiant) en valeur elo approximative sur notre échelle interne (milieu du
-    palier de 100, faute de connaître le RR exact de l'adversaire à cet instant)."""
-    bucket_index = tier_id - 3
-    if bucket_index < 0:
-        return 50.0
-    return bucket_index * 100 + 50
-
-
-def average_lobby_elo(players: list[dict], exclude_name: str, exclude_tag: str) -> Optional[float]:
-    """Elo moyen approximatif des 9 autres joueurs d'un match (équipe + adversaires),
-    en excluant le joueur recherché. None si aucun rang exploitable n'est trouvé."""
-    tiers = [
-        p.get("tier", {}).get("id")
-        for p in players
-        if not (
-            (p.get("name") or "").lower() == exclude_name.lower()
-            and (p.get("tag") or "").lower() == exclude_tag.lower()
-        )
-    ]
-    tiers = [t for t in tiers if t is not None]
-    if not tiers:
-        return None
-    return sum(tier_id_to_approx_elo(t) for t in tiers) / len(tiers)
-
-
-def fetch_match_detail(cfg: Config, match_id: str) -> dict:
-    """Timeout volontairement court (6s, contre 15s par défaut) : c'est un
-    enrichissement optionnel (voir compute_lobby_adjustment) appelé jusqu'à 20 fois
-    de suite, pas la fonctionnalité principale. Mieux vaut échouer vite sur un match
-    et passer au suivant que de laisser /mmr bloqué plusieurs minutes si l'API est
-    lente à répondre sur certains matchs."""
-    url = f"https://api.henrikdev.xyz/valorant/v4/match/{cfg.region}/{match_id}"
-    return _get(url, cfg.api_key, timeout=6)
-
-
-def compute_lobby_adjustment(
-    history: list[MatchPoint], cfg: Config, n_samples: int = 20, damping: float = 0.3
-) -> np.ndarray:
-    """Échantillonne ~n_samples matchs répartis sur l'historique, récupère leur
-    composition complète, et calcule un ajustement d'elo (positif si le lobby
-    était plus fort que le joueur à ce moment-là, négatif sinon) interpolé sur
-    tout l'historique. Renvoie un tableau de deltas, un par point de `history`
-    (tout à 0.0 si aucun échantillon n'a pu être récupéré).
-
-    Heuristique, pas un calcul validé statistiquement : `damping` limite l'ampleur
-    de l'ajustement (30% de l'écart de force du lobby par défaut) pour qu'un seul
-    match échantillonné ne fasse pas dévier la courbe simulée de façon disproportionnée."""
-    candidate_indices = [i for i, m in enumerate(history) if m.match_id]
-    if not candidate_indices:
-        return np.zeros(len(history))
-
-    step = max(1, len(candidate_indices) // n_samples)
-    sample_indices = candidate_indices[::step][:n_samples]
-
-    sample_points: list[tuple[int, float]] = []
-    for i in sample_indices:
-        point = history[i]
-        try:
-            match_data = fetch_match_detail(cfg, point.match_id)
-        except Exception:
-            continue
-
-        players = match_data.get("data", {}).get("players", [])
-        lobby_elo = average_lobby_elo(players, cfg.name, cfg.tag)
-        if lobby_elo is None:
-            continue
-
-        diff = lobby_elo - point.elo
-        sample_points.append((i, diff * damping))
-        time.sleep(0.2)  # anti-rate-limit, même esprit que fetch_stored_history_paginated
-
-    if not sample_points:
-        return np.zeros(len(history))
-
-    xs = [p[0] for p in sample_points]
-    ys = [p[1] for p in sample_points]
-    return np.interp(np.arange(len(history)), xs, ys)
 
 
 def fetch_mmr_history(cfg: Config, min_matches: int = 10, max_matches: Optional[int] = 300) -> list[MatchPoint]:
@@ -717,7 +624,7 @@ def plot_comparison(
     fig, ax = plt.subplots(figsize=(11, 6.5), facecolor=COLOR_BG)
     ax.set_facecolor(COLOR_BG)
 
-    ax.plot([], [], color=COLOR_REAL, linewidth=2.6, label="Rang réel (couleur = rang)")  # entrée légende neutre
+    ax.plot([], [], color=COLOR_REAL, linewidth=2.6, label="ELO compétitif de l'API (proxy du rang)")
     for i in range(n - 1):
         seg_color = elo_to_color(real_elo[i], radiant_threshold_rr)
         ax.plot(
@@ -726,7 +633,7 @@ def plot_comparison(
         )
     x_sim = range(len(mean_sim))
     ax.plot(
-        x_sim, mean_sim, label="Chaîne de Markov ordre 2, ajustée à la force du lobby (moyenne simulée)",
+        x_sim, mean_sim, label="Simulation Markov (moyenne, même période)",
         color=COLOR_SIM, linewidth=1.6, solid_capstyle="round",
     )
     ax.fill_between(
@@ -783,7 +690,7 @@ def plot_comparison(
             va=va,
             fontsize=8,
             color=COLOR_TEXT,
-            fontweight="medium",
+            fontweight="normal",
             arrowprops=dict(arrowstyle="-", color="#aaaaaa", lw=0.8),
         )
         ax.scatter([idx], [val], s=18, color=COLOR_REAL, zorder=5, edgecolors=COLOR_BG, linewidths=0.8)
@@ -804,8 +711,8 @@ def plot_comparison(
     )
 
     ax.set_xlabel("Numéro de match", fontsize=10.5, labelpad=8)
-    ax.set_ylabel("Rang", fontsize=10.5, labelpad=8)
-    ax.set_title(f"Progression MMR de {name}#{tag}", fontsize=15, fontweight="bold", color=COLOR_TEXT, pad=16)
+    ax.set_ylabel("ELO compétitif (proxy du rang)", fontsize=10.5, labelpad=8)
+    ax.set_title(f"Historique compétitif de {name}#{tag}", fontsize=15, fontweight="bold", color=COLOR_TEXT, pad=16)
     legend = ax.legend(loc="upper left", frameon=True, fontsize=9.5)
     legend.get_frame().set_facecolor(COLOR_BG)
     legend.get_frame().set_edgecolor("#dddddd")
@@ -834,25 +741,9 @@ def build_mmr_graph(name: str, tag: str, region: str) -> tuple[io.BytesIO, int]:
 
     cfg.state_width = adaptive_state_width(len(history))
 
-    # Échantillonne ~20 matchs pour ajuster le modèle à la force réelle du lobby
-    # (voir compute_lobby_adjustment). La courbe "réelle" tracée plus bas reste
-    # basée sur l'historique brut, non ajusté : seule la chaîne apprend sur les
-    # valeurs recalibrées, pour que la simulation reflète la difficulté rencontrée.
-    lobby_adjustment = compute_lobby_adjustment(history, cfg, n_samples=20)
-    adjusted_history = [
-        MatchPoint(
-            date=m.date,
-            elo=max(0, int(round(m.elo + lobby_adjustment[i]))),
-            rr_delta=m.rr_delta,
-            result=m.result,
-            match_id=m.match_id,
-        )
-        for i, m in enumerate(history)
-    ]
-
     start_state = to_state(history[0].elo, cfg.state_width)
     chain = ControlledMarkovChainOrder2(width=cfg.state_width)
-    chain.fit(adjusted_history)
+    chain.fit(history)
     local_rates = local_conditional_win_rates(history)
     sims = simulate_order2(chain, start_state, len(history) - 1, local_rates, n_runs=1000)
 
@@ -900,7 +791,7 @@ class MMRMarkov(commands.Cog):
         except Exception as e:
             print(f"[MMR] Impossible d'envoyer le message d'erreur ('{content}') : {e}")
 
-    @app_commands.command(name="mmr", description="Affiche la progression du MMR d'un joueur (modèle statistique)")
+    @app_commands.command(name="mmr", description="Affiche l'historique compétitif et sa simulation (MMR caché inaccessible)")
     @app_commands.describe(
         pseudo="Riot ID complet, format Pseudo#Tag (ex: Dodo#1234)",
         region="Région du compte",
@@ -951,11 +842,11 @@ class MMRMarkov(commands.Cog):
 
         file = discord.File(image_buffer, filename="mmr_progression.png")
         embed = discord.Embed(
-            title=f"📈 Progression MMR — {name}#{tag}",
+            title=f"📈 Progression compétitive — {name}#{tag}",
             description=(
-                "Modèle statistique (chaîne de Markov d'ordre 2) : la courbe noire est le MMR réel "
-                "(proxy), la rouge la moyenne simulée, la zone rose l'écart-type. Riot ne publie pas "
-                "la vraie formule, ceci est une approximation."
+                "La courbe bleue montre l'ELO compétitif fourni par l'API (un proxy du rang visible), "
+                "la rouge une simulation statistique sur la même période, et la zone rose son écart-type. "
+                "Ce n'est pas le MMR caché : Riot ne l'expose pas et n'en publie pas la formule exacte."
             ),
             color=discord.Color.red(),
         )
